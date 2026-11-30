@@ -1235,7 +1235,7 @@ fn process_block(
     for shard in &block.shards {
         if let Some(chunk) = &shard.chunk {
             for txwo in &chunk.transactions {
-                let tx_hash = txwo.transaction.hash;
+                let tx_hash = txwo.transaction.id();
                 for receipt_id in &txwo.outcome.execution_outcome.outcome.receipt_ids {
                     tx_cache.store_receipt_to_tx(receipt_id, &tx_hash);
                 }
