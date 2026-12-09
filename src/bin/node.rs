@@ -33,6 +33,15 @@
 //!                                 limit for a stream following the chain head (default 5)
 //!   INDEXER_HEALTH_MAX_FINAL_LATENCY_SEC
 //!                                 limit for a final / near-final stream (default 15)
+//!
+//! A node that falls more than `epoch_sync.epoch_sync_horizon_num_epochs` (default 2) epochs
+//! behind cannot catch up in place: nearcore validates an epoch sync proof and then asks the host
+//! binary to delete its data and restart. Like `neard`, this binary then writes
+//! `<home>/<store.path>/.EPOCH_SYNC_DATA_RESET`, re-execs itself, and on startup **deletes the
+//! hot store directory** (default `<home>/data`) before bootstrapping it from scratch via epoch,
+//! header, state and block sync. Archival nodes never take this path and never delete. While the
+//! node re-syncs, the final stream stays parked and follows the Redis tip that other writers
+//! advance, so it resumes near live once the node catches up.
 
 use std::io::Write;
 mod common;
@@ -44,12 +53,14 @@ use fastnear_primitives::block_with_tx_hash::BlockWithTxHashes;
 use fastnear_primitives::near_primitives::hash::hash;
 use fastnear_primitives::near_primitives::hash::CryptoHash;
 use fastnear_primitives::near_primitives::views::ReceiptView;
+use near_client::client_actor::ShutdownReason;
 use near_indexer::near_primitives::hash::CryptoHash as BlockHash;
 use near_indexer::near_primitives::types::{BlockHeight, Finality};
 use redis_db::RedisDB;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs::{create_dir_all, File, OpenOptions};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -117,6 +128,10 @@ const DEFAULT_INDEXER_HEALTH_PORT: u16 = 3040;
 /// How old the last processed block may be for `/indexer-health` to report a stream as healthy.
 const DEFAULT_INDEXER_HEALTH_MAX_OPTIMISTIC_LATENCY_SEC: f64 = 5.0;
 const DEFAULT_INDEXER_HEALTH_MAX_FINAL_LATENCY_SEC: f64 = 15.0;
+
+/// Written into the hot store directory to request that it be deleted on the next start. Same
+/// name and place as `neard`'s, so either binary honours a reset the other one requested.
+const EPOCH_SYNC_DATA_RESET_MARKER: &str = ".EPOCH_SYNC_DATA_RESET";
 
 #[derive(Default)]
 pub struct TxCache {
@@ -568,7 +583,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let home_dir = std::path::PathBuf::from(near_indexer::get_default_home());
 
-    common::setup_tracing("redis=info,tokio_reactor=info,near=info,stats=info,telemetry=info,indexer=info,aggregated=info,redisnode=info");
+    // `sync` carries the epoch sync lifecycle ("entering epoch sync", "requesting data reset",
+    // "bootstrapped from epoch sync"); without it a stuck sync is invisible.
+    common::setup_tracing("redis=info,tokio_reactor=info,near=info,stats=info,telemetry=info,indexer=info,aggregated=info,redisnode=info,sync=info");
 
     tracing::log::info!(target: PROJECT_ID, "Starting indexer");
 
@@ -593,9 +610,8 @@ fn main() {
             sys.block_on(async move {
                 let mut db = RedisDB::new(None).await.unwrap();
                 let last_id = db.last_id(&blocks_key).await.unwrap();
-                let mut last_redis_block_height: Option<BlockHeight> = last_id
-                    .as_ref()
-                    .map(|id| id.split_once("-").unwrap().0.parse().unwrap());
+                let mut last_redis_block_height: Option<BlockHeight> =
+                    last_id.as_deref().map(stream_id_height);
                 let expected_block_height = if finality == Finality::None
                     || (start_block.is_none() && last_redis_block_height.is_none())
                 {
@@ -693,7 +709,7 @@ fn main() {
                 tracing::log::info!(target: PROJECT_ID, "Serving indexer health on 0.0.0.0:{}/indexer-health", indexer_health_port);
 
                 let indexer_config = near_indexer::IndexerConfig {
-                    home_dir,
+                    home_dir: home_dir.clone(),
                     // `sync_mode`, `finality` and `interval` only feed `streamer::start`, which we
                     // never call. Sweeping is driven by `Builder`/`Output` below.
                     sync_mode: near_indexer::SyncModeEnum::BlockHeight(expected_block_height),
@@ -704,7 +720,37 @@ fn main() {
                     skip_broken_blocks: false,
                 };
 
-                let indexer = near_indexer::Indexer::new(indexer_config).await.expect("Failed to create indexer");
+                // Started by hand rather than through `near_indexer::Indexer::new`, which passes no
+                // shutdown signal. Without one a node that falls past the epoch sync horizon
+                // validates a proof, finds nobody to ask for a data reset, and retries epoch sync
+                // forever.
+                let near_config = indexer_config
+                    .load_near_config()
+                    .expect("Failed to load near config");
+                // Same rule as `neard`: the hot store lives at `store.path`, relative to home.
+                let hot_store_path = home_dir.join(
+                    near_config
+                        .config
+                        .store
+                        .path
+                        .as_deref()
+                        .unwrap_or_else(|| Path::new("data")),
+                );
+                apply_pending_data_reset(&hot_store_path, near_config.client_config.archive);
+                let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(16);
+                let near_node = nearcore::start_with_config_and_synchronization(
+                    &home_dir,
+                    near_config.clone(),
+                    near_async::ActorSystem::new(),
+                    Some(shutdown_tx),
+                    None,
+                )
+                .await
+                .expect("Failed to start near node");
+                actix::spawn(watch_node_shutdown(shutdown_rx, hot_store_path, exec_restart));
+                let indexer = near_indexer::Indexer::from_near_node(indexer_config, near_config, &near_node);
+                // The remaining handles, which `Indexer::new` drops as well.
+                drop(near_node);
 
                 // `run` turns the window on only once two outputs are actually sweeping.
                 let block_cache_window = if outputs.len() > 1 { block_cache_window } else { 0 };
@@ -796,6 +842,99 @@ fn start_health_server(port: u16, checks: Vec<HealthCheck>) -> actix_web::dev::S
     .run()
 }
 
+/// Deletes the hot store if a previous run asked for it with the reset marker, returning whether
+/// it did. Must run before the node opens its store. Archival nodes keep their data, as in `neard`;
+/// they never enter epoch sync, so for them the marker can only be a mistake.
+fn apply_pending_data_reset(hot_store_path: &Path, is_archival: bool) -> bool {
+    let marker_path = hot_store_path.join(EPOCH_SYNC_DATA_RESET_MARKER);
+    if !marker_path.exists() {
+        return false;
+    }
+    if is_archival {
+        tracing::log::warn!(target: PROJECT_ID, "Found {} but the node is archival; keeping its data", marker_path.display());
+        return false;
+    }
+    tracing::log::warn!(target: PROJECT_ID, "Found {}: deleting {} so the node bootstraps from scratch via epoch sync", marker_path.display(), hot_store_path.display());
+    std::fs::remove_dir_all(hot_store_path).unwrap_or_else(|err| {
+        panic!(
+            "Failed to delete {} for the epoch sync data reset: {}",
+            hot_store_path.display(),
+            err
+        )
+    });
+    true
+}
+
+/// Durably records that the hot store must be deleted on the next start. The directory is fsynced
+/// too, because fsyncing the file alone does not persist its directory entry on every filesystem.
+fn write_data_reset_marker(hot_store_path: &Path) {
+    let marker_path = hot_store_path.join(EPOCH_SYNC_DATA_RESET_MARKER);
+    create_dir_all(hot_store_path).expect("Failed to create the hot store directory");
+    std::fs::write(&marker_path, b"").expect("Failed to write the epoch sync data reset marker");
+    File::open(&marker_path)
+        .and_then(|f| f.sync_all())
+        .expect("Failed to fsync the epoch sync data reset marker");
+    File::open(hot_store_path)
+        .and_then(|d| d.sync_all())
+        .expect("Failed to fsync the hot store directory");
+}
+
+/// Acts on the node's own shutdown requests, which is what `neard`'s main loop does for it.
+///
+/// On `EpochSyncDataReset` the node has proven it is too far behind to catch up in place. Nothing
+/// here awaits between writing the marker and calling `restart`, and this task shares the sweep's
+/// single-threaded runtime, so the sweep is parked at an await point throughout: it never sees the
+/// actors gone and is never cut mid-write. The store is not closed first, as in `neard`, because
+/// the next start deletes it.
+async fn watch_node_shutdown(
+    mut shutdown_rx: tokio::sync::broadcast::Receiver<ShutdownReason>,
+    hot_store_path: PathBuf,
+    restart: impl FnOnce(),
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        match shutdown_rx.recv().await {
+            Ok(ShutdownReason::EpochSyncDataReset) => {
+                tracing::log::error!(target: PROJECT_ID, "The node is too far behind to catch up in place. Deleting {} and restarting to bootstrap it via epoch sync", hot_store_path.display());
+                write_data_reset_marker(&hot_store_path);
+                near_async::shutdown_all_actors();
+                restart();
+                return;
+            }
+            Ok(ShutdownReason::ExpectedShutdown) => {
+                tracing::log::warn!(target: PROJECT_ID, "The node reached its configured expected_shutdown height; exiting");
+                std::process::exit(0);
+            }
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => return,
+        }
+    }
+}
+
+/// Replaces this process with a fresh copy of itself, same arguments, same PID. Falls back to
+/// `argv[0]` when the running binary has been replaced on disk (Linux then reports its old path
+/// with a " (deleted)" suffix), which also picks up a newly deployed build.
+#[cfg(unix)]
+fn exec_restart() {
+    use std::os::unix::process::CommandExt;
+    let binary = env::current_exe()
+        .ok()
+        .filter(|path| path.exists())
+        .or_else(|| env::args_os().next().map(PathBuf::from))
+        .expect("Failed to determine the executable to restart");
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    tracing::log::warn!(target: PROJECT_ID, "Restarting {:?} with {:?}", binary, args);
+    let err = std::process::Command::new(&binary).args(&args).exec();
+    // The marker is already on disk, so whatever restarts us next still deletes the store.
+    panic!("Failed to exec {:?}: {}", binary, err);
+}
+
+#[cfg(not(unix))]
+fn exec_restart() {
+    tracing::log::error!(target: PROJECT_ID, "Restart the process to finish the epoch sync data reset");
+    std::process::exit(1);
+}
+
 /// Blocks still to sweep before this output is level with its head.
 ///
 /// `Some(0)` is the caught-up state: the cursor sits one past the last block emitted, and that
@@ -839,6 +978,58 @@ fn describe_work(work: Option<BlockHeight>) -> String {
         Some(work) => format!("{} blocks behind its head", work),
         None => "ahead of its own node's head".to_string(),
     }
+}
+
+/// Block height of a Redis stream entry id (`<height>-0`).
+fn stream_id_height(id: &str) -> BlockHeight {
+    id.split_once('-')
+        .and_then(|(height, _)| height.parse().ok())
+        .unwrap_or_else(|| panic!("Unexpected stream id {:?}", id))
+}
+
+/// Whether this output is in the state of a freshly started process: it has not processed a block
+/// since it was anchored, and its node is still below its cursor, so it could not have. Only Redis-
+/// anchored outputs qualify; the optimistic one anchors on the chain head instead.
+fn waiting_for_node(output: &Output) -> bool {
+    output.config.finality != Finality::None
+        && output.last_block_height.is_none()
+        && remaining_work(output).is_none()
+}
+
+/// The `(cursor, watermark)` a restart would anchor this output on right now, if it is waiting
+/// for its node and the Redis tip has moved past what it was anchored on.
+///
+/// This exists for the hours a node spends re-syncing after an epoch sync data reset, while other
+/// writers keep advancing the stream. Anchored only once, at startup, the output would come back
+/// to rebuild everything they wrote in the meantime, or, if the node re-synced into a later epoch,
+/// to a cursor below the node's first block and hit the skipped-block assert. It only ever moves
+/// forward, onto blocks Redis already holds, so it cannot open a gap; with a single writer the tip
+/// cannot move while the output waits, and this never fires.
+fn reanchor_target(output: &Output, redis_top: BlockHeight) -> Option<(BlockHeight, BlockHeight)> {
+    if !waiting_for_node(output) || redis_top <= output.redis_watermark {
+        return None;
+    }
+    let cursor = (redis_top + 1).saturating_sub(output.config.receipt_backfill_depth);
+    Some((cursor, redis_top))
+}
+
+async fn reanchor_from_redis(output: &mut Output, db: &mut RedisDB) {
+    let redis_top = match db.last_id(&output.config.blocks_key).await {
+        Ok(Some(id)) => stream_id_height(&id),
+        Ok(None) => return,
+        Err(err) => {
+            tracing::log::warn!(target: PROJECT_ID, "[{}] Failed to read the Redis tip to re-anchor: {}", output.config.name, err);
+            let _ = db.reconnect().await;
+            return;
+        }
+    };
+    let Some((cursor, watermark)) = reanchor_target(output, redis_top) else {
+        return;
+    };
+    tracing::log::info!(target: PROJECT_ID, "[{}] node head {} is below cursor {}; re-anchored from Redis tip {}, sweeping from {}", output.config.name, output.head, output.cursor, redis_top, cursor);
+    output.cursor = cursor;
+    output.expected_block_height = cursor;
+    output.redis_watermark = watermark;
 }
 
 /// Sweep order: outputs that are up to date go first, so a backfill (notably the ~260 blocks the
@@ -959,6 +1150,10 @@ async fn run(
                 output.head = head;
                 output.head_timestamp = head_timestamp;
             }
+        }
+
+        if tick % STATS_EVERY_N_TICKS == 0 && waiting_for_node(&outputs[0]) {
+            reanchor_from_redis(&mut outputs[0], &mut db).await;
         }
 
         update_optimistic_gate(&builder, &mut outputs, optimistic_enable_threshold, tick).await;
@@ -1586,5 +1781,110 @@ mod tests {
             output("optimistic", Finality::None, 740, 1001),
         ];
         assert_eq!(priority_order(&outputs), vec![0, 1]);
+    }
+
+    /// A fresh directory standing in for `<home>/data`, unique per test so they can run in parallel.
+    fn scratch_hot_store(name: &str) -> PathBuf {
+        let path = env::temp_dir().join(format!("redis-node-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&path);
+        create_dir_all(path.join("nested")).unwrap();
+        std::fs::write(path.join("nested").join("000001.sst"), b"data").unwrap();
+        path
+    }
+
+    #[test]
+    fn data_reset_marker_deletes_only_a_non_archival_store() {
+        let hot_store = scratch_hot_store("data-reset");
+        let marker = hot_store.join(EPOCH_SYNC_DATA_RESET_MARKER);
+
+        // No marker: an ordinary start leaves the store alone, archival or not.
+        assert!(!apply_pending_data_reset(&hot_store, false));
+        assert!(!apply_pending_data_reset(&hot_store, true));
+        assert!(hot_store.join("nested").join("000001.sst").exists());
+
+        // The writer puts the marker exactly where the startup check looks for it.
+        write_data_reset_marker(&hot_store);
+        assert!(marker.exists());
+
+        // Archival nodes keep everything, marker included, as `neard` does.
+        assert!(!apply_pending_data_reset(&hot_store, true));
+        assert!(marker.exists());
+        assert!(hot_store.join("nested").join("000001.sst").exists());
+
+        assert!(apply_pending_data_reset(&hot_store, false));
+        assert!(!hot_store.exists());
+    }
+
+    #[actix_web::test]
+    async fn data_reset_request_writes_the_marker_before_restarting() {
+        let hot_store = scratch_hot_store("watch-reset");
+        let marker = hot_store.join(EPOCH_SYNC_DATA_RESET_MARKER);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(16);
+        shutdown_tx.send(ShutdownReason::EpochSyncDataReset).unwrap();
+
+        // `Some(true)`: restart was called, and the marker was already durable at that point.
+        let marker_seen_at_restart = std::cell::Cell::new(None);
+        watch_node_shutdown(shutdown_rx, hot_store.clone(), || {
+            marker_seen_at_restart.set(Some(marker.exists()))
+        })
+        .await;
+        assert_eq!(marker_seen_at_restart.get(), Some(true));
+
+        // The restarted process then deletes the store before the node opens it.
+        assert!(apply_pending_data_reset(&hot_store, false));
+        assert!(!hot_store.exists());
+    }
+
+    #[actix_web::test]
+    async fn closed_shutdown_channel_never_restarts() {
+        let hot_store = scratch_hot_store("watch-closed");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(16);
+        drop(shutdown_tx);
+
+        let restarted = std::cell::Cell::new(false);
+        watch_node_shutdown(shutdown_rx, hot_store.clone(), || restarted.set(true)).await;
+        assert!(!restarted.get());
+        assert!(!hot_store.join(EPOCH_SYNC_DATA_RESET_MARKER).exists());
+        std::fs::remove_dir_all(&hot_store).unwrap();
+    }
+
+    #[test]
+    fn stream_ids_parse_to_their_block_height() {
+        assert_eq!(stream_id_height("228210548-0"), 228210548);
+    }
+
+    #[test]
+    fn parked_final_output_follows_the_redis_tip() {
+        // Anchored at startup on Redis tip 1249 (cursor = 1249 + 1 - 250), with the node re-syncing
+        // far below it.
+        let parked = || {
+            let mut o = output("final", Finality::Final, 1000, 500);
+            o.redis_watermark = 1249;
+            o
+        };
+        assert_eq!(remaining_work(&parked()), None);
+
+        // Other writers moved Redis on: anchor where a restart would, right now.
+        assert_eq!(reanchor_target(&parked(), 5000), Some((4751, 5000)));
+
+        // Never backwards, and not for a tip it already accounts for.
+        assert_eq!(reanchor_target(&parked(), 1249), None);
+        assert_eq!(reanchor_target(&parked(), 1000), None);
+
+        // Once the node reaches the cursor the output makes progress on its own. `head + 1 ==
+        // cursor` is the caught-up state, not a parked one.
+        let mut reached = parked();
+        reached.head = 999;
+        assert_eq!(reanchor_target(&reached, 5000), None);
+
+        // Anything already processed pins the anchor: its tx cache and hash chain depend on it.
+        let mut started = parked();
+        started.last_block_height = Some(1001);
+        assert_eq!(reanchor_target(&started, 5000), None);
+
+        // A chain-head stream anchors on the head, not on Redis.
+        let mut optimistic = output("final", Finality::None, 1000, 500);
+        optimistic.redis_watermark = 1249;
+        assert_eq!(reanchor_target(&optimistic, 5000), None);
     }
 }

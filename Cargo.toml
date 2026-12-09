@@ -1,6 +1,6 @@
 [package]
 name = "redis-node"
-version = "2.15.0-rc.1"
+version = "2.15.1"
 authors = ["Eugene The Dream"]
 rust-version = "1.95.0"
 edition = "2021"
@@ -41,7 +41,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_repr = "0.1.6"
 
-near-indexer = { git = "https://github.com/fastnear/nearcore", rev = "37641bd859480eacede66b2491219e0ffb6ecae6" }
+near-indexer = { git = "https://github.com/fastnear/nearcore", rev = "6844889ffcd7cb0b5736271b92fa200aa88baf43" }
+# Must stay on the same rev as near-indexer (upgrade all four together). `node` starts the node
+# itself to receive nearcore's shutdown signal, which `near_indexer::Indexer::new` drops.
+# `default-features = false` keeps rosetta_rpc off; near-indexer already enables json_rpc.
+nearcore = { git = "https://github.com/fastnear/nearcore", rev = "6844889ffcd7cb0b5736271b92fa200aa88baf43" }
+near-client = { git = "https://github.com/fastnear/nearcore", rev = "6844889ffcd7cb0b5736271b92fa200aa88baf43" }
+near-async = { git = "https://github.com/fastnear/nearcore", rev = "6844889ffcd7cb0b5736271b92fa200aa88baf43" }
 borsh = "1.5.0"
 
 itertools = "0.12.0"
@@ -52,8 +58,8 @@ redis = { version = "0.26.0", features = ["tokio-comp", "tokio-native-tls-comp",
 tar = "0.4"
 flate2 = "1.0"
 
-fastnear-primitives = "0.39.0-rc.1"
-fastnear-neardata-fetcher = "0.39.0-rc.1"
+fastnear-primitives = "0.39.1"
+fastnear-neardata-fetcher = "0.39.1"
 reqwest = { version = "0.12", features = ["json"] }
 
 [profile.release]
