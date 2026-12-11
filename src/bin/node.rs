@@ -42,6 +42,12 @@
 //! header, state and block sync. Archival nodes never take this path and never delete. While the
 //! node re-syncs, the final stream stays parked and follows the Redis tip that other writers
 //! advance, so it resumes near live once the node catches up.
+//!
+//! Each stream is written by its own task on its own Redis connection, strictly in order, so the
+//! sweep builds the next blocks while uploads are in flight. An output that falls behind still
+//! builds every block, but checks its stream's tip about once a second and does not upload blocks
+//! other writers already added: uploading costs far more than building, so this is what lets a
+//! lagging node catch up quickly behind redundant writers.
 
 use std::io::Write;
 mod common;
@@ -63,7 +69,7 @@ use std::fs::{create_dir_all, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub type BlockHashes = Vec<CryptoHash>;
 
@@ -113,15 +119,31 @@ const OPTIMISTIC_DISABLE_MULTIPLIER: u64 = 4;
 /// the timescale of syncing rather than of one sweep, which is what actually settles it.
 const OPTIMISTIC_ENABLE_MAX_HEAD_AGE_SECS: u64 = 30;
 
-/// Consecutive ticks the primary must stay over the shed threshold before we shed, and how long to
-/// wait afterwards before reconsidering. At the default 50ms interval that is 5s of sustained
-/// overload and a 30s cooldown - the optimistic output re-anchors and replays ~260 blocks every
-/// time it starts, so starting it must never be cheap to trigger.
-const OPTIMISTIC_SHED_TICKS: u32 = 100;
-const OPTIMISTIC_COOLDOWN_TICKS: u64 = 600;
+/// How long the primary must stay over the shed threshold before we shed, and how long to wait
+/// afterwards before reconsidering - the optimistic output re-anchors and replays ~260 blocks every
+/// time it starts, so starting it must never be cheap to trigger. Wall clock rather than ticks: a
+/// tick lasts 50ms when live but up to `TICK_WORK_BUDGET` per output while catching up.
+const OPTIMISTIC_SHED_AFTER: Duration = Duration::from_secs(5);
+const OPTIMISTIC_COOLDOWN: Duration = Duration::from_secs(30);
 
-/// How often (in sweep ticks) to log cursor/cache stats.
-const STATS_EVERY_N_TICKS: u64 = 200;
+/// How often to log cursor/cache stats.
+const STATS_EVERY: Duration = Duration::from_secs(10);
+
+/// The longest one output may sweep in a single tick before yielding to the other output and to
+/// the control logic (heads, Redis tips, the optimistic gate, stats). Without it a backlog is swept
+/// in one tick, during which none of that runs: the optimistic output can never be shed, and two
+/// lagging outputs take turns in multi-minute sweeps.
+const TICK_WORK_BUDGET: Duration = Duration::from_millis(500);
+
+/// How often to re-read an output's Redis tip while it is backfilling, to skip writing blocks
+/// other writers already added. Each read returns a whole block, so it is rate-limited, and it is
+/// never done while live.
+const REDIS_TIP_REFRESH_BACKFILLING: Duration = Duration::from_secs(1);
+/// The same while parked waiting for a re-syncing node, which can last hours.
+const REDIS_TIP_REFRESH_WAITING: Duration = Duration::from_secs(10);
+
+/// Serialized blocks each output may have queued for its Redis writer before the sweep waits.
+const WRITE_QUEUE_DEPTH: usize = 32;
 
 const DEFAULT_INDEXER_HEALTH_PORT: u16 = 3040;
 
@@ -439,11 +461,25 @@ pub struct OutputConfig {
 /// Holds the block's own timestamp rather than the latency logged for it: the endpoint derives the
 /// latency from the clock at request time, so a stalled sweep reads as growing latency instead of
 /// freezing at the last good value.
+///
+/// For a stream that writes to Redis, a block counts once it is in Redis, so a backed-up writer
+/// reads as latency too.
 #[derive(Default)]
 pub struct StreamHealth {
     /// Header timestamp (unix nanos) of the last processed block. 0 until the first block.
     pub last_block_timestamp_ns: AtomicU64,
     pub last_block_height: AtomicU64,
+}
+
+impl StreamHealth {
+    /// Never moves backwards: the sweep records blocks it does not write (warm-up, already in
+    /// Redis) while the writer may still be finishing earlier ones.
+    pub fn record(&self, block_height: BlockHeight, block_timestamp_ns: u64) {
+        self.last_block_timestamp_ns
+            .fetch_max(block_timestamp_ns, Ordering::Relaxed);
+        self.last_block_height
+            .fetch_max(block_height, Ordering::Relaxed);
+    }
 }
 
 /// Mutable per-output state.
@@ -466,10 +502,17 @@ pub struct Output {
     /// Timestamp (unix nanos) of the block at `head`, for judging whether the node is caught up.
     pub head_timestamp: u64,
     pub enabled: bool,
-    /// Consecutive ticks this output has been over the shed threshold.
-    pub shed_streak: u32,
-    /// Tick before which a shed output must not be reconsidered.
-    pub reactivate_after_tick: u64,
+    /// When the primary went over the shed threshold, while this (optimistic) output runs.
+    pub overloaded_since: Option<Instant>,
+    /// Before this, a shed output must not be reconsidered.
+    pub reactivate_after: Option<Instant>,
+    /// Last known top of this output's Redis stream, 0 if unknown. Only read while catching up.
+    pub redis_tip: BlockHeight,
+    pub redis_tip_read_at: Option<Instant>,
+    /// Blocks not written because the stream already had them.
+    pub skipped_writes: u64,
+    /// Where serialized blocks go to be written, in order. `None` unless streaming to Redis.
+    pub writer: Option<tokio::sync::mpsc::Sender<WriteRequest>>,
 }
 
 impl Output {
@@ -486,9 +529,20 @@ impl Output {
             head: 0,
             head_timestamp: 0,
             enabled: true,
-            shed_streak: 0,
-            reactivate_after_tick: 0,
+            overloaded_since: None,
+            reactivate_after: None,
+            redis_tip: 0,
+            redis_tip_read_at: None,
+            skipped_writes: 0,
+            writer: None,
         }
+    }
+
+    /// Blocks queued for the writer but not yet written.
+    pub fn queued_writes(&self) -> usize {
+        self.writer
+            .as_ref()
+            .map_or(0, |writer| writer.max_capacity() - writer.capacity())
     }
 }
 
@@ -682,6 +736,26 @@ fn main() {
                     // Anchored by `maybe_activate_optimistic` once the final output has caught up.
                     optimistic.enabled = false;
                     outputs.push(optimistic);
+                }
+
+                // One writer per stream, each on its own connection, so the sweep never waits on an
+                // upload and the two streams' uploads overlap rather than queue behind each other.
+                for output in outputs.iter_mut().filter(|o| o.config.stream_to_redis) {
+                    let sink = RedisDB::new(None).await.expect("Failed to connect the Redis writer");
+                    let (writer, write_rx) = tokio::sync::mpsc::channel(WRITE_QUEUE_DEPTH);
+                    actix::spawn(run_writer(
+                        sink,
+                        WriterConfig {
+                            name: output.config.name,
+                            blocks_key: output.config.blocks_key.clone(),
+                            max_num_blocks: output.config.max_num_blocks,
+                            fatal_on_redis_failure: output.config.fatal_on_redis_failure,
+                            initial_retry_delay: Duration::from_millis(INITIAL_RETRY_DELAY),
+                        },
+                        Arc::clone(&output.health),
+                        write_rx,
+                    ));
+                    output.writer = Some(writer);
                 }
 
                 // Bound before neard boots, so a port conflict fails in milliseconds rather than
@@ -968,9 +1042,14 @@ fn should_activate_optimistic(
 }
 
 /// Whether the primary is overloaded this tick, counting towards shedding the optimistic output.
-/// Shedding only happens once this has held for `OPTIMISTIC_SHED_TICKS` ticks in a row.
+/// Shedding only happens once this has held continuously for `OPTIMISTIC_SHED_AFTER`.
 fn optimistic_is_crowding_primary(work: Option<BlockHeight>, threshold: u64) -> bool {
     !matches!(work, Some(work) if work <= threshold.saturating_mul(OPTIMISTIC_DISABLE_MULTIPLIER))
+}
+
+/// Whether an overload that began at `overloaded_since` has lasted long enough to shed.
+fn shed_due(overloaded_since: Option<Instant>, now: Instant) -> bool {
+    overloaded_since.is_some_and(|since| now.saturating_duration_since(since) >= OPTIMISTIC_SHED_AFTER)
 }
 
 fn describe_work(work: Option<BlockHeight>) -> String {
@@ -1013,20 +1092,62 @@ fn reanchor_target(output: &Output, redis_top: BlockHeight) -> Option<(BlockHeig
     Some((cursor, redis_top))
 }
 
-async fn reanchor_from_redis(output: &mut Output, db: &mut RedisDB) {
-    let redis_top = match db.last_id(&output.config.blocks_key).await {
-        Ok(Some(id)) => stream_id_height(&id),
-        Ok(None) => return,
+/// How often this output's Redis tip is worth re-reading right now, or `None` if it isn't.
+///
+/// Only an output that is behind needs it: one parked for a re-syncing node follows the tip to
+/// re-anchor, and one backfilling skips writing what the tip shows other writers already added. A
+/// live output never reads it, so steady state costs nothing extra. A dry run writes nothing, so
+/// it only re-anchors.
+fn tip_refresh_interval(output: &Output) -> Option<Duration> {
+    if waiting_for_node(output) {
+        Some(REDIS_TIP_REFRESH_WAITING)
+    } else if output.config.stream_to_redis
+        && remaining_work(output).is_some_and(|work| work > BACKFILL_GAP)
+    {
+        Some(REDIS_TIP_REFRESH_BACKFILLING)
+    } else {
+        None
+    }
+}
+
+/// Whether `block_height` is already in this output's stream, so writing it would only be
+/// rejected as a duplicate. Uploading a block costs far more than building it, so skipping these
+/// is what makes catching up behind other writers fast. Safe because the stream's top only grows:
+/// Redis refuses any XADD at or below it.
+fn already_in_redis(output: &Output, block_height: BlockHeight) -> bool {
+    output.config.stream_to_redis && block_height <= output.redis_tip
+}
+
+/// Re-reads the output's Redis tip if one is due, then re-anchors on it if the output is still
+/// waiting for its node. Keeps the previous tip if Redis can't be read.
+async fn refresh_redis_tip(output: &mut Output, db: &mut RedisDB, now: Instant) {
+    let Some(interval) = tip_refresh_interval(output) else {
+        return;
+    };
+    if output
+        .redis_tip_read_at
+        .is_some_and(|read_at| now.saturating_duration_since(read_at) < interval)
+    {
+        return;
+    }
+    output.redis_tip_read_at = Some(now);
+    match db.last_id(&output.config.blocks_key).await {
+        Ok(Some(id)) => output.redis_tip = stream_id_height(&id),
+        // An empty (or deleted) stream holds nothing, so nothing may be skipped.
+        Ok(None) => {
+            output.redis_tip = 0;
+            return;
+        }
         Err(err) => {
-            tracing::log::warn!(target: PROJECT_ID, "[{}] Failed to read the Redis tip to re-anchor: {}", output.config.name, err);
+            tracing::log::warn!(target: PROJECT_ID, "[{}] Failed to read the Redis tip: {}", output.config.name, err);
             let _ = db.reconnect().await;
             return;
         }
-    };
-    let Some((cursor, watermark)) = reanchor_target(output, redis_top) else {
+    }
+    let Some((cursor, watermark)) = reanchor_target(output, output.redis_tip) else {
         return;
     };
-    tracing::log::info!(target: PROJECT_ID, "[{}] node head {} is below cursor {}; re-anchored from Redis tip {}, sweeping from {}", output.config.name, output.head, output.cursor, redis_top, cursor);
+    tracing::log::info!(target: PROJECT_ID, "[{}] node head {} is below cursor {}; re-anchored from Redis tip {}, sweeping from {}", output.config.name, output.head, output.cursor, output.redis_tip, cursor);
     output.cursor = cursor;
     output.expected_block_height = cursor;
     output.redis_watermark = watermark;
@@ -1054,9 +1175,10 @@ fn priority_order(outputs: &[Output]) -> Vec<usize> {
 
 /// The optimistic stream has no completeness contract - it already re-anchors near the head on
 /// every restart - so while the primary output has a real backlog we don't run it at all and spend
-/// the whole machine on catching up. Capping work per tick would not help: the cost is
-/// `build_streamer_message`, and at a 50ms interval any per-tick budget asks for more seconds of
-/// work than there are seconds of wall clock.
+/// the whole machine on catching up. Once the primary is close again it re-activates near the head,
+/// which is also how the optimistic stream skips a backlog instead of replaying it. This only works
+/// because `TICK_WORK_BUDGET` keeps ticks short: when one tick swept a whole backlog, the overload
+/// was never observed for long enough to shed.
 ///
 /// Activation anchors on the node's *local* head rather than neardata. By this point the node is
 /// caught up, so the local head is the better anchor, and it keeps startup off
@@ -1066,7 +1188,8 @@ async fn update_optimistic_gate(
     builder: &Builder,
     outputs: &mut [Output],
     threshold: u64,
-    tick: u64,
+    now: Instant,
+    log_stats: bool,
 ) {
     if outputs.len() < 2 {
         return;
@@ -1081,27 +1204,27 @@ async fn update_optimistic_gate(
         // machine is already losing. The primary holds the completeness contract, so it gets the
         // machine. Shedding needs the overload to persist: a single bad tick is as likely to be
         // the optimistic output's own activation backfill, and reacting to that oscillates.
-        if optimistic_is_crowding_primary(work, threshold) {
-            outputs[1].shed_streak += 1;
-        } else {
-            outputs[1].shed_streak = 0;
+        if !optimistic_is_crowding_primary(work, threshold) {
+            outputs[1].overloaded_since = None;
+        } else if outputs[1].overloaded_since.is_none() {
+            outputs[1].overloaded_since = Some(now);
         }
-        if outputs[1].shed_streak >= OPTIMISTIC_SHED_TICKS {
+        if shed_due(outputs[1].overloaded_since, now) {
             let shed_at = threshold.saturating_mul(OPTIMISTIC_DISABLE_MULTIPLIER);
             outputs[1].enabled = false;
-            outputs[1].shed_streak = 0;
-            outputs[1].reactivate_after_tick = tick.saturating_add(OPTIMISTIC_COOLDOWN_TICKS);
-            tracing::log::error!(target: PROJECT_ID, "[{}] disabled: [{}] stayed {} for {} ticks (shed threshold {}); giving the machine to the final stream", outputs[1].config.name, outputs[0].config.name, describe_work(work), OPTIMISTIC_SHED_TICKS, shed_at);
+            outputs[1].overloaded_since = None;
+            outputs[1].reactivate_after = Some(now + OPTIMISTIC_COOLDOWN);
+            tracing::log::error!(target: PROJECT_ID, "[{}] disabled: [{}] stayed {} for {:?} (shed threshold {}); giving the machine to the final stream", outputs[1].config.name, outputs[0].config.name, describe_work(work), OPTIMISTIC_SHED_AFTER, shed_at);
         }
         return;
     }
 
-    if tick < outputs[1].reactivate_after_tick {
+    if outputs[1].reactivate_after.is_some_and(|after| now < after) {
         return;
     }
 
     if !should_activate_optimistic(work, head_age, threshold) {
-        if tick % STATS_EVERY_N_TICKS == 0 {
+        if log_stats {
             tracing::log::info!(target: PROJECT_ID, "[{}] holding off, [{}] is {} and its head is {}s old (thresholds {} blocks / {}s)", outputs[1].config.name, outputs[0].config.name, describe_work(work), head_age, threshold, OPTIMISTIC_ENABLE_MAX_HEAD_AGE_SECS);
         }
         return;
@@ -1120,7 +1243,7 @@ async fn update_optimistic_gate(
     optimistic.head = head;
     optimistic.head_timestamp = head_timestamp;
     optimistic.enabled = true;
-    optimistic.shed_streak = 0;
+    optimistic.overloaded_since = None;
     tracing::log::info!(target: PROJECT_ID, "[{}] activated at head {}: sweeping from {}, emitting above {}", optimistic.config.name, head, cursor, watermark);
 }
 
@@ -1137,10 +1260,19 @@ async fn run(
         outputs.len() <= 2 && (outputs.len() < 2 || outputs[1].config.finality == Finality::None),
         "outputs[0] is the primary stream and outputs[1], when present, is the optimistic one"
     );
-    let mut tick: u64 = 0;
+    let mut next_stats_at = Instant::now() + STATS_EVERY;
+    let mut backlog = false;
     loop {
-        tokio::time::sleep(interval).await;
-        tick += 1;
+        // A tick that ran out of budget goes straight on: the interval only paces polling for new
+        // blocks, and a backlog has plenty.
+        if !backlog {
+            tokio::time::sleep(interval).await;
+        }
+        let now = Instant::now();
+        let log_stats = now >= next_stats_at;
+        if log_stats {
+            next_stats_at = now + STATS_EVERY;
+        }
 
         for output in outputs.iter_mut() {
             if !output.enabled {
@@ -1150,14 +1282,12 @@ async fn run(
                 output.head = head;
                 output.head_timestamp = head_timestamp;
             }
+            refresh_redis_tip(output, &mut db, now).await;
         }
 
-        if tick % STATS_EVERY_N_TICKS == 0 && waiting_for_node(&outputs[0]) {
-            reanchor_from_redis(&mut outputs[0], &mut db).await;
-        }
+        update_optimistic_gate(&builder, &mut outputs, optimistic_enable_threshold, now, log_stats).await;
 
-        update_optimistic_gate(&builder, &mut outputs, optimistic_enable_threshold, tick).await;
-
+        backlog = false;
         let enabled = outputs.iter().filter(|o| o.enabled).count();
         builder
             .cache
@@ -1182,31 +1312,34 @@ async fn run(
             // nothing and falls into a 1000-block backward scan. Building contiguously keeps the
             // insert/remove pairing self-consistent, exactly as a single-finality node does.
             let use_cache = outputs[i].head.saturating_sub(outputs[i].cursor) <= BACKFILL_GAP;
-            advance(
+            backlog |= advance(
                 &mut builder,
                 &mut outputs[i],
-                &mut db,
                 &mut log_file,
                 keep_until,
                 use_cache,
+                Instant::now() + TICK_WORK_BUDGET,
             )
             .await;
         }
 
-        if tick % STATS_EVERY_N_TICKS == 0 {
+        if log_stats {
             let cursors = outputs
                 .iter()
                 .filter(|o| o.enabled)
                 .map(|o| {
                     format!(
-                        "{}=cursor {} head {} ({} left, head {}s old)",
+                        "{}=cursor {} head {} ({} left, head {}s old, redis tip {}, skipped {}, queued {})",
                         o.config.name,
                         o.cursor,
                         o.head,
                         remaining_work(o)
                             .map(|w| w.to_string())
                             .unwrap_or_else(|| "-".to_string()),
-                        head_age_secs(o)
+                        head_age_secs(o),
+                        o.redis_tip,
+                        o.skipped_writes,
+                        o.queued_writes()
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1223,28 +1356,37 @@ async fn run(
 /// those heights are re-read next tick. That matters at the tip: `fetch_latest_block` can return a
 /// head whose height index is not readable yet, and retiring that height permanently would leave a
 /// hole that trips the skipped-block assert on the very next block.
+///
+/// Once `deadline` passes it stops after the next block it emits and returns `true` if heights up
+/// to the head are left, which the next tick picks up where this one stopped. Only ever right after
+/// a block: the cursor does not move past empty heights, so stopping among them would make every
+/// tick re-walk the same ones without progress, instead of reaching the block after them.
 async fn advance(
     builder: &mut Builder,
     output: &mut Output,
-    db: &mut RedisDB,
     log_file: &mut File,
     keep_until: BlockHeight,
     use_cache: bool,
-) {
+    deadline: Instant,
+) -> bool {
     let mut block_height = output.cursor;
     while block_height <= output.head {
         if let Some((_block_hash, bytes)) = builder
             .get_or_build(block_height, keep_until, use_cache)
             .await
         {
-            emit_block(output, db, log_file, &bytes).await;
+            emit_block(output, log_file, &bytes).await;
             output.cursor = block_height + 1;
+            if output.cursor <= output.head && Instant::now() >= deadline {
+                return true;
+            }
         }
         block_height += 1;
     }
+    false
 }
 
-async fn emit_block(output: &mut Output, db: &mut RedisDB, log_file: &mut File, bytes: &[u8]) {
+async fn emit_block(output: &mut Output, log_file: &mut File, bytes: &[u8]) {
     // Bridges the two copies of `near_primitives` in the dependency graph (2.13.4 from the git
     // fork vs 0.37.4 from crates.io). Each output needs its own instance because
     // `BlockWithTxHashes` is not `Clone` and `process_block` mutates it in place.
@@ -1291,14 +1433,6 @@ async fn emit_block(output: &mut Output, db: &mut RedisDB, log_file: &mut File, 
         .as_nanos() as u64;
     let time_diff_ns = current_time_ns.saturating_sub(block_timestamp);
     tracing::log::info!(target: PROJECT_ID, "[{}] Processing block {}\tlatency {:.3} sec", output.config.name, block_height, time_diff_ns as f64 / 1e9f64);
-    output
-        .health
-        .last_block_timestamp_ns
-        .store(block_timestamp, Ordering::Relaxed);
-    output
-        .health
-        .last_block_height
-        .store(block_height, Ordering::Relaxed);
     let receipts_with_missing_tx_hashes =
         process_block(&mut output.tx_cache, &mut block, output.last_block_height);
     output.last_block_height = Some(block_height);
@@ -1349,7 +1483,18 @@ async fn emit_block(output: &mut Output, db: &mut RedisDB, log_file: &mut File, 
         }
     }
 
-    if !past_watermark || (!output.config.stream_to_redis && !output.config.log_blocks) {
+    // Nothing to write: warm-up below the watermark, a block another writer already added, or an
+    // output that neither streams nor logs. Uploading costs far more than building, so skipping
+    // the already-added ones is what lets a lagging output catch up behind other writers.
+    let already_added = already_in_redis(output, block_height);
+    if !past_watermark
+        || already_added
+        || (!output.config.stream_to_redis && !output.config.log_blocks)
+    {
+        if past_watermark && already_added {
+            output.skipped_writes += 1;
+        }
+        output.health.record(block_height, block_timestamp);
         return;
     }
 
@@ -1366,57 +1511,145 @@ async fn emit_block(output: &mut Output, db: &mut RedisDB, log_file: &mut File, 
         .expect("Failed to write to log file");
     }
 
-    if !output.config.stream_to_redis {
+    let Some(writer) = &output.writer else {
+        // Not streaming to Redis: the block is done once logged.
+        output.health.record(block_height, block_timestamp);
         return;
+    };
+    // Waits only when the writer is `WRITE_QUEUE_DEPTH` blocks behind, which is the backpressure
+    // that keeps the sweep from running away from Redis. The writer only stops by panicking, which
+    // aborts the process, so a closed channel cannot be observed here in practice.
+    writer
+        .send(WriteRequest {
+            block_height,
+            block_timestamp_ns: block_timestamp,
+            serialized_block,
+        })
+        .await
+        .expect("The Redis writer stopped");
+}
+
+/// A serialized block on its way to Redis.
+pub struct WriteRequest {
+    pub block_height: BlockHeight,
+    pub block_timestamp_ns: u64,
+    pub serialized_block: String,
+}
+
+/// What a writer needs to know about the stream it writes.
+struct WriterConfig {
+    name: &'static str,
+    blocks_key: String,
+    max_num_blocks: Option<usize>,
+    /// See `OutputConfig::fatal_on_redis_failure`.
+    fatal_on_redis_failure: bool,
+    initial_retry_delay: Duration,
+}
+
+/// Where a writer sends blocks; a trait so tests can script what Redis answers.
+trait StreamSink {
+    async fn xadd(
+        &mut self,
+        key: &str,
+        id: &str,
+        data: &[(String, String)],
+        max_len: Option<usize>,
+    ) -> redis::RedisResult<String>;
+    async fn reconnect(&mut self) -> redis::RedisResult<()>;
+}
+
+impl StreamSink for RedisDB {
+    async fn xadd(
+        &mut self,
+        key: &str,
+        id: &str,
+        data: &[(String, String)],
+        max_len: Option<usize>,
+    ) -> redis::RedisResult<String> {
+        RedisDB::xadd(self, key, id, data, max_len).await
     }
 
-    let data = vec![(BLOCK_KEY.to_string(), serialized_block)];
+    async fn reconnect(&mut self) -> redis::RedisResult<()> {
+        RedisDB::reconnect(self).await
+    }
+}
 
-    let id = format!("{}-0", block_height);
-
-    let mut delay = tokio::time::Duration::from_millis(INITIAL_RETRY_DELAY);
-    for iter in 0..=MAX_RETRIES {
-        if iter == MAX_RETRIES {
-            let message = format!(
-                "[{}] Failed to write block {} to redis after {} attempts",
-                output.config.name, block_height, MAX_RETRIES
-            );
-            if output.config.fatal_on_redis_failure {
-                panic!("{}. Don't want to skip the block", message);
-            }
-            // The optimistic stream tolerates gaps by construction, so don't take the final
-            // stream down with it.
-            tracing::log::error!(target: PROJECT_ID, "{}. Skipping the block", message);
-            break;
+/// Writes one output's blocks to Redis in the order the sweep produced them, off the sweep's path,
+/// so the sweep builds the next blocks while this uploads, and the two streams' uploads overlap.
+///
+/// Strictly one write in flight. Pipelining would let block h+1 land while h failed, and h's retry
+/// would then be rejected as a duplicate: a silent gap in a stream that must not have one. Writing
+/// in order and retrying each block until it is in keeps the stream a contiguous prefix of what the
+/// sweep produced, exactly as writing inline did.
+async fn run_writer<S: StreamSink>(
+    mut sink: S,
+    config: WriterConfig,
+    health: Arc<StreamHealth>,
+    mut requests: tokio::sync::mpsc::Receiver<WriteRequest>,
+) {
+    while let Some(request) = requests.recv().await {
+        let (block_height, block_timestamp_ns) = (request.block_height, request.block_timestamp_ns);
+        if write_block(&mut sink, &config, request).await {
+            health.record(block_height, block_timestamp_ns);
         }
-        let result = db
-            .xadd(
-                &output.config.blocks_key,
-                &id,
-                &data,
-                output.config.max_num_blocks,
-            )
-            .await;
-        match result {
+    }
+}
+
+fn is_duplicate_id(err: &redis::RedisError) -> bool {
+    err.kind() == redis::ErrorKind::ResponseError
+        && err
+            .to_string()
+            .contains("The ID specified in XADD is equal or smaller than the target stream top item")
+}
+
+/// Writes one block, retrying until Redis has it, and returns whether the stream now holds it. A
+/// duplicate counts: another writer already put it there. Running out of retries is fatal for a
+/// stream that must not have gaps, and skips the block otherwise.
+async fn write_block<S: StreamSink>(
+    sink: &mut S,
+    config: &WriterConfig,
+    request: WriteRequest,
+) -> bool {
+    let id = format!("{}-0", request.block_height);
+    let data = vec![(BLOCK_KEY.to_string(), request.serialized_block)];
+    let mut delay = config.initial_retry_delay;
+    for _ in 0..MAX_RETRIES {
+        match sink
+            .xadd(&config.blocks_key, &id, &data, config.max_num_blocks)
+            .await
+        {
             Ok(res) => {
-                tracing::log::info!(target: PROJECT_ID, "[{}] Added {}", output.config.name, res);
-                break;
+                let current_time_ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos() as u64;
+                let latency_ns = current_time_ns.saturating_sub(request.block_timestamp_ns);
+                tracing::log::info!(target: PROJECT_ID, "[{}] Added {}\tlatency {:.3} sec", config.name, res, latency_ns as f64 / 1e9f64);
+                return true;
+            }
+            Err(err) if is_duplicate_id(&err) => {
+                tracing::log::warn!(target: PROJECT_ID, "[{}] Duplicate ID {}: {}", config.name, id, err);
+                return true;
             }
             Err(err) => {
-                if err.kind() == redis::ErrorKind::ResponseError &&
-                    err.to_string().contains("The ID specified in XADD is equal or smaller than the target stream top item") {
-                    tracing::log::warn!(target: PROJECT_ID, "[{}] Duplicate ID {}: {}", output.config.name, id, err);
-                    break;
-                } else {
-                    tracing::log::error!(target: PROJECT_ID, "[{}] Error: {}", output.config.name, err);
-                    tokio::time::sleep(delay).await;
-                    let _ = db.reconnect().await;
-                    delay *= 2;
-                    continue;
-                }
+                tracing::log::error!(target: PROJECT_ID, "[{}] Error: {}", config.name, err);
+                tokio::time::sleep(delay).await;
+                let _ = sink.reconnect().await;
+                delay *= 2;
             }
         }
     }
+    let message = format!(
+        "[{}] Failed to write block {} to redis after {} attempts",
+        config.name, request.block_height, MAX_RETRIES
+    );
+    if config.fatal_on_redis_failure {
+        panic!("{}. Don't want to skip the block", message);
+    }
+    // The optimistic stream tolerates gaps by construction, so don't take the final stream down
+    // with it.
+    tracing::log::error!(target: PROJECT_ID, "{}. Skipping the block", message);
+    false
 }
 
 fn process_block(
@@ -1886,5 +2119,213 @@ mod tests {
         let mut optimistic = output("final", Finality::None, 1000, 500);
         optimistic.redis_watermark = 1249;
         assert_eq!(reanchor_target(&optimistic, 5000), None);
+    }
+
+    #[test]
+    fn redis_tip_is_only_read_while_behind() {
+        let streaming = |finality, cursor, head| {
+            let mut o = output("final", finality, cursor, head);
+            o.config.stream_to_redis = true;
+            o
+        };
+
+        // Parked for a re-syncing node: the slow cadence, streaming or not.
+        assert_eq!(
+            tip_refresh_interval(&output("final", Finality::Final, 1000, 500)),
+            Some(REDIS_TIP_REFRESH_WAITING)
+        );
+        // Backfilling: the fast cadence, for either finality.
+        assert_eq!(
+            tip_refresh_interval(&streaming(Finality::Final, 1000, 2000)),
+            Some(REDIS_TIP_REFRESH_BACKFILLING)
+        );
+        assert_eq!(
+            tip_refresh_interval(&streaming(Finality::None, 1000, 2000)),
+            Some(REDIS_TIP_REFRESH_BACKFILLING)
+        );
+        // A dry run writes nothing, so a backlog gives it nothing to skip.
+        assert_eq!(
+            tip_refresh_interval(&output("final", Finality::Final, 1000, 2000)),
+            None
+        );
+        // Live, or only a few blocks behind: never. `head + 1 - cursor` blocks are left, so this
+        // is exactly `BACKFILL_GAP` behind, the most that still counts as live.
+        assert_eq!(tip_refresh_interval(&streaming(Finality::Final, 1001, 1000)), None);
+        let at_gap = streaming(Finality::Final, 1000, 1000 + BACKFILL_GAP - 1);
+        assert_eq!(remaining_work(&at_gap), Some(BACKFILL_GAP));
+        assert_eq!(tip_refresh_interval(&at_gap), None);
+    }
+
+    #[test]
+    fn only_blocks_at_or_below_the_redis_tip_are_skipped() {
+        let mut o = output("final", Finality::Final, 1000, 2000);
+        o.redis_tip = 1500;
+        // A dry run never skips: its log must stay complete.
+        assert!(!already_in_redis(&o, 1200));
+
+        o.config.stream_to_redis = true;
+        assert!(already_in_redis(&o, 1200));
+        assert!(already_in_redis(&o, 1500));
+        assert!(!already_in_redis(&o, 1501));
+
+        // An unknown tip skips nothing.
+        o.redis_tip = 0;
+        assert!(!already_in_redis(&o, 1200));
+    }
+
+    #[test]
+    fn optimistic_is_shed_after_five_seconds_of_overload() {
+        let start = Instant::now();
+        assert!(!shed_due(None, start));
+        assert!(!shed_due(Some(start), start));
+        assert!(!shed_due(Some(start), start + Duration::from_millis(4_999)));
+        assert!(shed_due(Some(start), start + OPTIMISTIC_SHED_AFTER));
+        assert!(shed_due(Some(start), start + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn stream_health_never_moves_backwards() {
+        let health = StreamHealth::default();
+        health.record(100, 1_000);
+        // An earlier block finishing its write after a later one was recorded.
+        health.record(90, 900);
+        assert_eq!(health.last_block_height.load(Ordering::Relaxed), 100);
+        assert_eq!(health.last_block_timestamp_ns.load(Ordering::Relaxed), 1_000);
+        health.record(101, 1_100);
+        assert_eq!(health.last_block_height.load(Ordering::Relaxed), 101);
+        assert_eq!(health.last_block_timestamp_ns.load(Ordering::Relaxed), 1_100);
+    }
+
+    /// Redis as a script: each XADD gets the next scripted answer, `Ok` once the script runs out.
+    #[derive(Default)]
+    struct ScriptedSink {
+        answers: std::collections::VecDeque<redis::RedisResult<String>>,
+        attempted_ids: Vec<String>,
+        reconnects: usize,
+    }
+
+    impl StreamSink for &mut ScriptedSink {
+        async fn xadd(
+            &mut self,
+            _key: &str,
+            id: &str,
+            _data: &[(String, String)],
+            _max_len: Option<usize>,
+        ) -> redis::RedisResult<String> {
+            self.attempted_ids.push(id.to_string());
+            self.answers.pop_front().unwrap_or_else(|| Ok(id.to_string()))
+        }
+
+        async fn reconnect(&mut self) -> redis::RedisResult<()> {
+            self.reconnects += 1;
+            Ok(())
+        }
+    }
+
+    fn duplicate_id_error() -> redis::RedisError {
+        redis::RedisError::from((
+            redis::ErrorKind::ResponseError,
+            "An error was signalled by the server",
+            "The ID specified in XADD is equal or smaller than the target stream top item"
+                .to_string(),
+        ))
+    }
+
+    fn connection_error() -> redis::RedisError {
+        redis::RedisError::from(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset",
+        ))
+    }
+
+    fn writer_config(fatal_on_redis_failure: bool) -> WriterConfig {
+        WriterConfig {
+            name: "test",
+            blocks_key: "test".to_string(),
+            max_num_blocks: None,
+            fatal_on_redis_failure,
+            initial_retry_delay: Duration::from_micros(1),
+        }
+    }
+
+    fn write_request(block_height: BlockHeight) -> WriteRequest {
+        WriteRequest {
+            block_height,
+            block_timestamp_ns: block_height * 1_000,
+            serialized_block: format!("{{\"height\":{}}}", block_height),
+        }
+    }
+
+    /// Feeds `heights` through a writer, then closes the queue and waits for it to drain.
+    async fn run_scripted_writer(
+        sink: &mut ScriptedSink,
+        fatal_on_redis_failure: bool,
+        heights: &[BlockHeight],
+    ) -> Arc<StreamHealth> {
+        let health = Arc::new(StreamHealth::default());
+        let (writer, requests) = tokio::sync::mpsc::channel(WRITE_QUEUE_DEPTH);
+        for &height in heights {
+            writer.send(write_request(height)).await.unwrap();
+        }
+        drop(writer);
+        run_writer(
+            sink,
+            writer_config(fatal_on_redis_failure),
+            Arc::clone(&health),
+            requests,
+        )
+        .await;
+        health
+    }
+
+    #[test]
+    fn duplicate_id_errors_are_recognised() {
+        assert!(is_duplicate_id(&duplicate_id_error()));
+        assert!(!is_duplicate_id(&connection_error()));
+    }
+
+    #[actix_web::test]
+    async fn writer_writes_in_order_and_counts_duplicates_as_written() {
+        let mut sink = ScriptedSink::default();
+        sink.answers = [Ok("10-0".to_string()), Err(duplicate_id_error())].into();
+        let health = run_scripted_writer(&mut sink, true, &[10, 11, 12]).await;
+        assert_eq!(sink.attempted_ids, vec!["10-0", "11-0", "12-0"]);
+        assert_eq!(sink.reconnects, 0);
+        assert_eq!(health.last_block_height.load(Ordering::Relaxed), 12);
+        assert_eq!(health.last_block_timestamp_ns.load(Ordering::Relaxed), 12_000);
+    }
+
+    #[actix_web::test]
+    async fn writer_retries_a_block_until_it_is_in() {
+        let mut sink = ScriptedSink::default();
+        sink.answers = [Err(connection_error()), Err(connection_error())].into();
+        let health = run_scripted_writer(&mut sink, true, &[10, 11]).await;
+        // Block 11 is never sent before block 10 is in.
+        assert_eq!(sink.attempted_ids, vec!["10-0", "10-0", "10-0", "11-0"]);
+        assert_eq!(sink.reconnects, 2);
+        assert_eq!(health.last_block_height.load(Ordering::Relaxed), 11);
+    }
+
+    #[actix_web::test]
+    async fn optimistic_writer_skips_a_block_it_cannot_write() {
+        let mut sink = ScriptedSink::default();
+        sink.answers = (0..MAX_RETRIES).map(|_| Err(connection_error())).collect();
+        let health = run_scripted_writer(&mut sink, false, &[10]).await;
+        assert_eq!(sink.attempted_ids.len(), MAX_RETRIES);
+        // Not in Redis, so not healthy on its account.
+        assert_eq!(health.last_block_height.load(Ordering::Relaxed), 0);
+
+        // The next block still goes out.
+        let health = run_scripted_writer(&mut sink, false, &[11]).await;
+        assert_eq!(sink.attempted_ids.last().unwrap(), "11-0");
+        assert_eq!(health.last_block_height.load(Ordering::Relaxed), 11);
+    }
+
+    #[actix_web::test]
+    #[should_panic(expected = "Don't want to skip the block")]
+    async fn final_writer_halts_rather_than_skip_a_block() {
+        let mut sink = ScriptedSink::default();
+        sink.answers = (0..MAX_RETRIES).map(|_| Err(connection_error())).collect();
+        run_scripted_writer(&mut sink, true, &[10, 11]).await;
     }
 }

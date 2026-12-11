@@ -45,7 +45,7 @@ near-indexer = { git = "https://github.com/fastnear/nearcore", rev = "6844889ffc
 # Must stay on the same rev as near-indexer (upgrade all four together). `node` starts the node
 # itself to receive nearcore's shutdown signal, which `near_indexer::Indexer::new` drops.
 # `default-features = false` keeps rosetta_rpc off; near-indexer already enables json_rpc.
-nearcore = { git = "https://github.com/fastnear/nearcore", rev = "6844889ffcd7cb0b5736271b92fa200aa88baf43" }
+nearcore = { git = "https://github.com/fastnear/nearcore", rev = "6844889ffcd7cb0b5736271b92fa200aa88baf43", default-features = false }
 near-client = { git = "https://github.com/fastnear/nearcore", rev = "6844889ffcd7cb0b5736271b92fa200aa88baf43" }
 near-async = { git = "https://github.com/fastnear/nearcore", rev = "6844889ffcd7cb0b5736271b92fa200aa88baf43" }
 borsh = "1.5.0"
