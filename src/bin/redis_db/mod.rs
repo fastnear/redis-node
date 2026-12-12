@@ -133,6 +133,24 @@ impl RedisDB {
             .await?;
         Ok(entries.first().map(|e| e.id().unwrap()))
     }
+
+    /// Same as `last_id`, but only the id crosses the network. `last_id` downloads the whole entry,
+    /// which for a block takes several round trips. Falls back to it where scripts are not allowed.
+    pub async fn last_id_only(&mut self, key: &str) -> redis::RedisResult<Option<String>> {
+        let res = redis::cmd("EVAL")
+            .arg(
+                "local e = redis.call('XREVRANGE', KEYS[1], '+', '-', 'COUNT', 1) \
+                 return e[1] and e[1][1]",
+            )
+            .arg(1)
+            .arg(key)
+            .query_async(&mut self.connection)
+            .await;
+        match res {
+            Err(err) if err.kind() != redis::ErrorKind::IoError => self.last_id(key).await,
+            res => res,
+        }
+    }
 }
 
 #[macro_export]
